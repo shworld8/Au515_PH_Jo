@@ -1,5 +1,6 @@
 import rclpy
 from rclpy.node import Node
+import numpy as np
 
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import Image
@@ -36,6 +37,18 @@ class Controller(Node):
         Node.__init__(self, 'controller')
 
         self.aruco_detector = aruco.ArucoDetector(aruco.getPredefinedDictionary(aruco.DICT_6X6_250), aruco.DetectorParameters())    #aruco config
+
+        # Controls Forward/Backward (Distance)
+        self.pid_dist = PID(Kp=0.8, Kd=0.4, Ki=0)  
+
+        # Controls Left/Right (Lateral)
+        self.pid_lat = PID(Kp=0.8, Kd=0.4, Ki=0)
+
+        # Controls Up/Down (Vertical)
+        self.pid_vert = PID(Kp=0.9, Kd=0.3, Ki=0)
+
+        # Controls Rotation (Yaw)
+        self.pid_yaw = PID(Kp=0.4, Kd=0.2, Ki=0) 
 
         self.cmd_vel_publisher_ = self.create_publisher(Twist, '/drone1/cmd_vel', 10)   #publisher for velocity commands
         self.create_timer(0.5, self.cmd_vel_loop)   #cmd_vel_loop called each 0.5s
@@ -80,6 +93,101 @@ class Controller(Node):
                 #TODO : Here, write your controller
                 #From the corners information, set the right command speed
                 #Like self.vx, self.vy, self.v_yaw, to control the UAV
+                
+                MTX = np.array([[921.9938565545156, 0.0, 480.5],
+                                [0.0, 921.9938565545156, 360.5],
+                                [0.0, 0.0, 1.0]], dtype=np.float64)
+
+                DIST = np.array([0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+                marker_length = 0.2
+                half_length = marker_length / 2.0
+
+                # For each detected marker: solvePnP and draw coordinate axes
+                for i, c in enumerate(corners):
+                    img_pts = c.reshape(-1, 2).astype(np.float32)
+
+                    # Define the 3D object points for the marker corners 
+                    obj_pts = np.array([
+                        [-half_length,  half_length, 0.0],
+                        [ half_length,  half_length, 0.0],
+                        [ half_length, -half_length, 0.0],
+                        [-half_length, -half_length, 0.0],
+                    ], dtype=np.float32)
+
+                    # Solve PnP (returns ret, rvec, tvec)
+                    ok, rvec, tvec = cv2.solvePnP(obj_pts, img_pts, MTX, DIST, flags=cv2.SOLVEPNP_ITERATIVE)
+                    if not ok:
+                        continue
+
+                    # Extract coordinates for the controller
+                    # tvec gives the position of the marker's CORNER relative to the camera
+                    x_cam = tvec[0][0]
+                    y_cam = tvec[1][0]
+                    z_cam = tvec[2][0]
+
+                    # Print the pose
+                    print(f"Pose: x={x_cam:.2f}m, y={y_cam:.2f}m, z={z_cam:.2f}m")
+
+                    # Draw axis: X=red, Y=green, Z=blue (length = marker_length*0.5)
+                    axis = np.float32([
+                        [0, 0, 0],
+                        [marker_length * 0.5, 0, 0],
+                        [0, marker_length * 0.5, 0],
+                        [0, 0, -marker_length * 0.5],
+                    ])
+                    imgpts, _ = cv2.projectPoints(axis, rvec, tvec, MTX, DIST)
+                    imgpts = imgpts.reshape(-1, 2).astype(int)
+
+                    corner = tuple(img_pts[0].astype(int))
+                    # X axis (red)
+                    cv2.line(gray, corner, tuple(imgpts[1]), (0, 0, 255), 3)
+                    # Y axis (green)
+                    cv2.line(gray, corner, tuple(imgpts[2]), (0, 255, 0), 3)
+                    # Z axis (blue)
+                    cv2.line(gray, corner, tuple(imgpts[3]), (255, 0, 0), 3)
+
+                    # --- PID CONTROL IMPLEMENTATION ---
+
+                    # 1. DISTANCE CONTROL (Drone moves Forward/Backward)
+                    target_dist = 3
+                    error_dist = z_cam - target_dist
+                    # If z_cam > 1.0 (too far), error is positive -> Move Forward (+vx)
+                    self.vx = self.pid_dist.loop(error_dist)
+
+
+                    # 2. LATERAL CONTROL (Drone moves Left/Right)
+                    # Cam X is Positive RIGHT. Drone Y is Positive LEFT.
+                    # If x_cam > 0.1 (Drone is to the left of target), we need to move Right (-vy)
+                    target_x = 0
+                    error_x = x_cam - target_x
+                    self.vy = -self.pid_lat.loop(error_x) 
+
+
+                    # 3. VERTICAL CONTROL (Drone moves Up/Down)
+                    # Cam Y is Positive DOWN. Drone Z is Positive UP.
+                    # If y_cam > 0.1 (Drone is too high/Target is down), we need to move Down (-vz)
+                    target_y = 0
+                    error_y = y_cam - target_y
+                    self.vz = -self.pid_vert.loop(error_y) 
+
+
+                    # 4. YAW CONTROL (Optional: Face the marker)
+                    # We use the horizontal error to turn the drone
+                    self.v_yaw = -self.pid_yaw.loop(error_x)
+
+
+                    # 5. SAFETY CLAMPING (Limit max speed to 0.5 m/s)
+                    # This prevents the drone from going crazy if the error is large
+                    self.vx = float(np.clip(self.vx, -0.5, 0.5))
+                    self.vy = float(np.clip(self.vy, -0.3, 0.3))
+                    self.vz = float(np.clip(self.vz, -0.3, 0.3))
+                    self.v_yaw = float(np.clip(self.v_yaw, -0.5, 0.5))
+
+                    print(f"Cmds: vx={self.vx:.2f}, vy={self.vy:.2f}, vz={self.vz:.2f}")
+                    
+                    break
+      
             else:
                 print("No tag seen..")
                 #The UAV stays in the same pose, it doesn't move
